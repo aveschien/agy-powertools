@@ -8,11 +8,13 @@ import {
   normalizeOptionalEphemeral,
   normalizeOptionalServiceTier
 } from '../lib/codex-bridge.mjs';
+import { isValidClaudeSessionId } from '../lib/claude-bridge.mjs';
 import {
   createExternalAgentService,
   DEFAULT_WORKER_TIMEOUT_MS,
   MAX_WORKER_TIMEOUT_MS,
   normalizeConversationId,
+  parseExternalTarget,
   resolveParentConversationId
 } from '../lib/external-agent.mjs';
 
@@ -57,8 +59,16 @@ function normalizeWorkerTimeoutMs(raw) {
 }
 
 function fallbackAllocateSessionId(target = '') {
-  const prefix = typeof target === 'string' && target.trim().startsWith('codex::') ? 'codex' : 'ext';
+  const backend = inferWorkerBackend(target);
+  const prefix = backend === 'claude-code' ? 'claude' : (backend === 'codex' ? 'codex' : 'ext');
   return `${prefix}_${randomBytes(8).toString('hex')}`;
+}
+
+function inferWorkerBackend(target, sessionId = '') {
+  const { kind } = parseExternalTarget(target);
+  if (kind === 'claude-code' || kind === 'codex' || kind === 'api') return kind;
+  if (sessionId.startsWith('claude_')) return 'claude-code';
+  return sessionId.startsWith('codex_') ? 'codex' : 'api';
 }
 
 export const SERVER_INFO = {
@@ -69,13 +79,17 @@ export const SERVER_INFO = {
 export const TOOLS = [
   {
     name: 'external_list_workers',
-    description: 'Inspect whether Powertools external subagents (子智能体 (Powertools)) are enabled in Settings, view the user configured default target and permission ceiling, inspect local OpenAI Codex binary and dynamic model catalog, list Direct-API providers, and check active/recent subagent sessions. Active workers include stillRunning: true and can be awaited with external_worker_run({ sessionId, waitOnly: true }).',
+    description: 'Inspect Powertools external subagent settings, the local OpenAI Codex and Claude Code CLI catalogs, Direct-API providers, and active or recent sessions. Active workers include stillRunning: true and can be awaited with external_worker_run({ sessionId, waitOnly: true }).',
     inputSchema: {
       type: 'object',
       properties: {
         forceCodexCatalog: {
           type: 'boolean',
-          description: 'Optional flag to bypass the 60s cache and force-refresh local OpenAI Codex binary detection and model discovery.'
+          description: 'Force-refresh local Codex and Claude Code binary detection and model catalogs.'
+        },
+        forceClaudeCatalog: {
+          type: 'boolean',
+          description: 'Force-refresh local Claude Code and Codex binary detection and model catalogs.'
         },
         conversationId: {
           type: 'string',
@@ -87,13 +101,13 @@ export const TOOLS = [
   },
   {
     name: 'external_ask',
-    description: 'Send a fast single-turn question, code explanation, or second-opinion request to the user configured Direct-API model or Native OpenAI Codex target (子智能体 (Powertools)). Returns a disabled notice when external subagents are turned off in Settings.',
+    description: 'Send a single-turn question, code explanation, or second-opinion request to a Direct-API model, native OpenAI Codex, or native Claude Code. Local CLI asks have read-only permissions.',
     inputSchema: {
       type: 'object',
       properties: {
         target: {
           type: 'string',
-          description: 'Optional target reference in <providerId>::<model>, codex::default, or codex::<exact_slug> format. Defaults to the user configured externalWorkerTarget.'
+          description: 'Optional target, using <providerId>::<model>, codex::default, codex::<exact_slug>, claude-code::default, or claude-code::<model>. Defaults to the configured externalWorkerTarget.'
         },
         prompt: {
           type: 'string',
@@ -103,9 +117,13 @@ export const TOOLS = [
           type: 'string',
           description: 'Optional system instruction.'
         },
+        cwd: {
+          type: 'string',
+          description: 'Optional project directory for local CLI asks. Defaults to the MCP process working directory.'
+        },
         reasoningEffort: {
           type: 'string',
-          description: 'Optional reasoning effort override for Native Codex targets (must match a supported effort for the selected Codex model, e.g. none, minimal, low, medium, high, xhigh, max, ultra).'
+          description: 'Optional reasoning effort override. Use a catalog-supported value for Codex. Claude Code supports low, medium, high, xhigh, and max.'
         },
         serviceTier: {
           type: 'string',
@@ -114,11 +132,11 @@ export const TOOLS = [
         images: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional local image file paths to attach via Codex --image (Native Codex targets only).'
+          description: 'Optional local image file paths for native Codex and Claude Code targets.'
         },
         ephemeral: {
           type: 'boolean',
-          description: 'Optional boolean for Native Codex targets. When true, passes --ephemeral so Codex does not persist a rollout session file on disk.'
+          description: 'Disable CLI session persistence for native Codex or Claude Code.'
         },
         timeoutMs: {
           type: 'integer',
@@ -131,13 +149,13 @@ export const TOOLS = [
   },
   {
     name: 'external_worker_run',
-    description: 'Delegate a local-codebase task to a Direct-API or Native OpenAI Codex external subagent (子智能体 (Powertools)). Always pass the absolute project cwd on launch or follow-up. For parallel workers, launch each with waitMs: 0 (or async: true) so workers start even when Antigravity dispatches MCP calls serially. After launching them all, pass each returned sessionId with waitOnly: true to await its result, or add waitMs: 0 for a status check. Ordinary calls default to a 120s wait (max 150s). Background workers have a 30-minute default execution timeout (max 60 min). Codex checks stdout, stderr, and rollout-file activity with a 15-minute inactivity watchdog by default. Use idleTimeoutMs to override it. Pass sessionId with a new prompt after completion to continue the session with full history. Permissions respect the user configured ceiling.',
+    description: 'Delegate a local-codebase task to a Direct-API, native OpenAI Codex, or native Claude Code external subagent. Pass the absolute project cwd on launch or follow-up. Launch parallel workers with waitMs: 0 (or async: true), then use the returned sessionId with waitOnly: true to await results. Claude Code allows two concurrent workers. Ordinary calls default to a 120s wait (max 150s). Background workers have a 30-minute execution timeout (max 60 min). Local CLIs have a default 15-minute inactivity timeout, configurable with idleTimeoutMs. Pass sessionId with a new prompt after completion to resume a persistent session. Permissions respect the user configured ceiling.',
     inputSchema: {
       type: 'object',
       properties: {
         target: {
           type: 'string',
-          description: 'Optional target reference in <providerId>::<model>, codex::default, or codex::<exact_slug> format. Defaults to the user configured externalWorkerTarget.'
+          description: 'Optional target, using <providerId>::<model>, codex::default, codex::<exact_slug>, claude-code::default, or claude-code::<model>. Defaults to the configured externalWorkerTarget.'
         },
         prompt: {
           type: 'string',
@@ -158,11 +176,11 @@ export const TOOLS = [
         permission: {
           type: 'string',
           enum: ['read-only', 'workspace-write', 'workspace-exec', 'full-access'],
-          description: 'Requested permission tier, capped by user settings. Full access requires an explicit request and a full-access ceiling, and is available only for local Codex.'
+          description: 'Requested permission tier, capped by settings. Full access requires an explicit request on every turn and a full-access ceiling, and is available on native Codex and Claude Code. Claude Code supports read-only, workspace-write, and full-access.'
         },
         reasoningEffort: {
           type: 'string',
-          description: 'Optional reasoning effort override for Native Codex targets (e.g. none, minimal, low, medium, high, xhigh, max, ultra).'
+          description: 'Optional reasoning effort override. Use a catalog-supported value for Codex. Claude Code supports low, medium, high, xhigh, and max.'
         },
         serviceTier: {
           type: 'string',
@@ -171,11 +189,11 @@ export const TOOLS = [
         images: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional local image file paths to attach via Codex --image (Native Codex targets only).'
+          description: 'Optional local image file paths for native Codex and Claude Code targets.'
         },
         ephemeral: {
           type: 'boolean',
-          description: 'Optional boolean for Native Codex targets. When true, passes --ephemeral (no rollout file persisted on disk; session cannot be resumed).'
+          description: 'Disable CLI session persistence for native Codex or Claude Code. The session cannot be resumed.'
         },
         maxSteps: {
           type: 'integer',
@@ -188,7 +206,7 @@ export const TOOLS = [
         idleTimeoutMs: {
           type: 'integer',
           minimum: 1,
-          description: 'Optional Codex inactivity timeout in milliseconds (default 900000 = 15 min). Positive overrides are clamped to 30000 ms and the total timeout.'
+          description: 'Optional local CLI inactivity timeout in milliseconds (default 900000 = 15 min). Positive overrides are clamped to 30000 ms and the total timeout.'
         },
         waitMs: {
           type: 'integer',
@@ -233,15 +251,31 @@ function sleepWithAbort(ms, signal) {
   });
 }
 
+function cliSessionFields(backend, session, worker) {
+  const ephemeral = session?.ephemeral ?? worker?.ephemeral;
+  const claudeSessionId = session?.claudeSessionId || worker?.claudeSessionId || '';
+  const resumable = ephemeral === true
+    ? false
+    : (session?.resumable ?? worker?.resumable ?? (backend === 'claude-code' ? isValidClaudeSessionId(claudeSessionId) : undefined));
+  return {
+    ...(backend === 'claude-code' ? {
+      claudeSessionId,
+      claudeSource: session?.claudeSource || worker?.claudeSource || ''
+    } : {}),
+    ...(ephemeral === true ? { ephemeral: true } : {}),
+    ...(typeof resumable === 'boolean' ? { resumable } : {}),
+    resumeCommand: resumable === false ? '' : (session?.resumeCommand || worker?.resumeCommand || '')
+  };
+}
+
 function buildStillRunningPayload(sessionId, worker = null, job = null) {
-  const serviceTier = normalizeOptionalServiceTier(worker?.serviceTier);
   const nowTs = Date.now();
   const startedAt = Number(worker?.startedAt) || Number(job?.startedAt) || nowTs;
   const elapsedMs = Math.max(0, nowTs - startedAt);
   const durationMs = Math.max(Number(worker?.durationMs) || 0, elapsedMs);
   const target = worker?.target || job?.target || '';
-  const backend = worker?.backend
-    || (String(target).startsWith('codex::') || String(sessionId).startsWith('codex_') ? 'codex' : 'api');
+  const backend = worker?.backend || inferWorkerBackend(target, sessionId);
+  const serviceTier = backend === 'codex' ? normalizeOptionalServiceTier(worker?.serviceTier) : '';
 
   const parentConversationId = normalizeConversationId(worker?.parentConversationId || job?.parentConversationId || '');
 
@@ -259,7 +293,7 @@ function buildStillRunningPayload(sessionId, worker = null, job = null) {
     model: worker?.model || '',
     phase: worker?.phase || 'running',
     step: Number(worker?.step) || 0,
-    ...(Number.isFinite(worker?.maxSteps) && worker.maxSteps > 0 ? { maxSteps: worker.maxSteps } : {}),
+    ...(Number.isFinite(worker?.maxSteps) ? { maxSteps: worker.maxSteps } : {}),
     durationMs,
     ...(worker?.contextWindow ? { contextWindow: worker.contextWindow } : {}),
     ...(worker?.usage ? { usage: worker.usage } : {}),
@@ -268,21 +302,36 @@ function buildStillRunningPayload(sessionId, worker = null, job = null) {
     ...(Number.isFinite(worker?.totalAdded) ? { totalAdded: worker.totalAdded } : {}),
     ...(Number.isFinite(worker?.totalRemoved) ? { totalRemoved: worker.totalRemoved } : {}),
     ...(worker?.codexThreadId ? { codexThreadId: worker.codexThreadId } : {}),
+    ...(worker?.codexSource ? { codexSource: worker.codexSource } : {}),
     ...(worker?.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
     ...(serviceTier ? { serviceTier } : {}),
-    resumeCommand: worker?.resumeCommand || '',
+    ...cliSessionFields(backend, worker, job),
     message: STILL_RUNNING_MESSAGE
   };
 }
 
+function selectDiskRun(session, worker) {
+  if (!session || !worker) return session || worker;
+  if (session.runId && worker.runId && session.runId !== worker.runId) {
+    return (Number(session.updatedAt) || 0) > (Number(worker.updatedAt) || 0) ? session : worker;
+  }
+  if (worker.status === 'running' || worker.status === 'stale') return worker;
+  return session;
+}
+
 function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
+  const latest = selectDiskRun(session, worker);
+  if (session?.runId && worker?.runId && session.runId !== worker.runId) {
+    if (latest === session) worker = null;
+    else session = null;
+  }
   const turns = Array.isArray(session?.turns) ? session.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const status = session?.status || worker?.status || 'completed';
+  const status = latest?.status || 'completed';
   const ok = status === 'completed';
   const backend = session?.backend
     || worker?.backend
-    || (String(session?.target || worker?.target || '').startsWith('codex::') || String(sessionId).startsWith('codex_') ? 'codex' : 'api');
+    || inferWorkerBackend(session?.target || worker?.target, sessionId);
   const finalText = (typeof lastTurn?.finalText === 'string' && lastTurn.finalText)
     ? lastTurn.finalText
     : (typeof worker?.summary === 'string' ? worker.summary : '');
@@ -291,11 +340,11 @@ function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
     || (typeof worker?.error === 'string' && worker.error)
     || (!ok ? `Worker ended with status: ${status}` : '');
   const code = !ok
-    ? (status === 'aborted'
+    ? (latest?.code || (status === 'aborted'
       ? 'ABORT_ERR'
       : (status === 'timeout'
         ? 'TIMEOUT'
-        : (status === 'stale' ? 'worker-stale' : 'worker-failed')))
+        : (status === 'stale' ? 'worker-stale' : 'worker-failed'))))
     : undefined;
   const touchedFiles = Array.isArray(session?.touchedFiles)
     ? session.touchedFiles
@@ -323,14 +372,17 @@ function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
     ok,
     backend,
     sessionId: session?.sessionId || worker?.sessionId || sessionId,
+    ...(latest?.runId ? { runId: latest.runId } : {}),
     ...(parentConversationId ? { parentConversationId } : {}),
     ...(backend === 'codex' ? {
       codexSource: session?.codexSource || worker?.codexSource || '',
       codexThreadId: session?.codexThreadId || worker?.codexThreadId || '',
-      reasoningEffort: session?.reasoningEffort || worker?.reasoningEffort || '',
       serviceTier: normalizeOptionalServiceTier(session?.serviceTier)
-        || normalizeOptionalServiceTier(worker?.serviceTier) || '',
-      resumeCommand: session?.resumeCommand || worker?.resumeCommand || ''
+        || normalizeOptionalServiceTier(worker?.serviceTier) || ''
+    } : {}),
+    ...(backend !== 'api' ? {
+      reasoningEffort: session?.reasoningEffort || worker?.reasoningEffort || '',
+      ...cliSessionFields(backend, session, worker)
     } : {}),
     target: session?.target || worker?.target || '',
     providerName: session?.providerName || worker?.providerName || '',
@@ -484,6 +536,12 @@ export function createExternalAgentMcpServer({
     }
   }
 
+  function readDiskRun(sessionId) {
+    const worker = readLiveWorker(sessionId);
+    const detail = worker?.status === 'running' ? null : readDiskDetail(sessionId);
+    return { worker, detail, latest: selectDiskRun(detail, worker) };
+  }
+
   async function waitOnBackgroundJob(job, { waitMs, signal, onProgress }) {
     if (waitMs === 0) {
       // Let an already-settled worker record its result without waiting on a timer.
@@ -516,23 +574,13 @@ export function createExternalAgentMcpServer({
       const reason = await sleepWithAbort(Math.min(pollIntervalMs, remaining), signal);
       if (reason === 'cancelled') break;
 
-      const statusRes = typeof service.getWorkerStatus === 'function'
-        ? service.getWorkerStatus({ sessionId })
-        : null;
-      if (!statusRes?.found) {
-        const diskDetail = readDiskDetail(sessionId);
-        if (diskDetail && diskDetail.status !== 'running') {
-          return normalizeDiskSessionResult(sessionId, diskDetail, null);
-        }
-        break;
+      const { worker, detail, latest } = readDiskRun(sessionId);
+      if (!latest) break;
+      if (latest.status !== 'running') {
+        return normalizeDiskSessionResult(sessionId, detail, worker);
       }
 
-      latestWorker = statusRes.worker;
-      if (latestWorker?.status !== 'running') {
-        const diskDetail = readDiskDetail(sessionId);
-        return normalizeDiskSessionResult(sessionId, diskDetail, latestWorker);
-      }
-
+      latestWorker = latest;
       const emitKey = `${latestWorker.updatedAt || 0}:${latestWorker.phase || ''}:${latestWorker.step || 0}`;
       if (emitKey !== lastEmitKey) {
         lastEmitKey = emitKey;
@@ -547,15 +595,12 @@ export function createExternalAgentMcpServer({
       }
     }
 
-    const finalStatus = typeof service.getWorkerStatus === 'function'
-      ? service.getWorkerStatus({ sessionId })
-      : null;
-    if (finalStatus?.found && finalStatus.worker?.status !== 'running') {
-      const diskDetail = readDiskDetail(sessionId);
-      return normalizeDiskSessionResult(sessionId, diskDetail, finalStatus.worker);
+    const { worker, detail, latest } = readDiskRun(sessionId);
+    if (latest && latest.status !== 'running') {
+      return normalizeDiskSessionResult(sessionId, detail, worker);
     }
 
-    return buildStillRunningPayload(sessionId, finalStatus?.found ? finalStatus.worker : latestWorker, null);
+    return buildStillRunningPayload(sessionId, latest || latestWorker, null);
   }
 
   async function handleExternalWorkerRun(args, { signal, onProgress, meta = null }) {
@@ -573,33 +618,37 @@ export function createExternalAgentMcpServer({
       }
 
       const existingJob = backgroundJobs.get(cleanSessionId);
+      let disk;
       if (existingJob) {
-        return await waitOnBackgroundJob(existingJob, { waitMs, signal, onProgress });
+        if (!existingJob.done) {
+          return await waitOnBackgroundJob(existingJob, { waitMs, signal, onProgress });
+        }
+        disk = readDiskRun(cleanSessionId);
+        const latest = disk.latest;
+        const newerRun = latest?.runId && latest.runId !== existingJob.result?.runId;
+        if (latest?.status !== 'running' && !newerRun) {
+          return existingJob.result;
+        }
+        backgroundJobs.delete(cleanSessionId);
       }
 
-      const statusRes = typeof service.getWorkerStatus === 'function'
-        ? service.getWorkerStatus({ sessionId: cleanSessionId })
-        : null;
-      const worker = statusRes?.found ? statusRes.worker : null;
-      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId);
-
-      if (!statusRes?.found && !diskDetail) {
+      const { worker, detail, latest } = disk || readDiskRun(cleanSessionId);
+      if (!latest) {
         return {
           ok: false,
           code: 'session-not-found',
-          error: statusRes?.error || `Worker session not found: ${cleanSessionId}`
+          error: `Worker session not found: ${cleanSessionId}`
         };
       }
 
-      const currentStatus = worker?.status || diskDetail?.status || 'completed';
-      if (currentStatus !== 'running') {
-        return normalizeDiskSessionResult(cleanSessionId, diskDetail, worker);
+      if (latest.status !== 'running') {
+        return normalizeDiskSessionResult(cleanSessionId, detail, worker);
       }
       if (waitMs === 0) {
-        return buildStillRunningPayload(cleanSessionId, worker || diskDetail);
+        return buildStillRunningPayload(cleanSessionId, latest);
       }
 
-      return await waitOnExternalDiskWorker(cleanSessionId, worker || diskDetail, { waitMs, signal, onProgress });
+      return await waitOnExternalDiskWorker(cleanSessionId, latest, { waitMs, signal, onProgress });
     }
 
     if (typeof args.prompt !== 'string' || !args.prompt.trim()) {
@@ -652,6 +701,7 @@ export function createExternalAgentMcpServer({
       finishedAt: null,
       role: jobRole,
       target: jobTarget,
+      ephemeral: args.ephemeral === true,
       done: false,
       yielded: false,
       result: null,
@@ -732,6 +782,7 @@ export function createExternalAgentMcpServer({
     const filterConvId = normalizeConversationId(args.conversationId || '');
     const rawList = await service.listWorkers({
       forceCodexCatalog: Boolean(args.forceCodexCatalog),
+      forceClaudeCatalog: Boolean(args.forceClaudeCatalog),
       ...(filterConvId ? { conversationId: filterConvId } : {})
     });
     const activeWorkers = Array.isArray(rawList?.activeWorkers)
@@ -750,7 +801,7 @@ export function createExternalAgentMcpServer({
         ...(job.parentConversationId ? { parentConversationId: job.parentConversationId } : {}),
         role: job.role,
         target: job.target,
-        backend: job.target.startsWith('codex::') || sid.startsWith('codex_') ? 'codex' : 'api',
+        backend: inferWorkerBackend(job.target, sid),
         status: 'running',
         phase: 'running',
         startedAt: job.startedAt,
@@ -802,6 +853,7 @@ export function createExternalAgentMcpServer({
         payload = await service.ask({
           target: args.target,
           prompt: args.prompt,
+          cwd: args.cwd,
           systemPrompt: args.systemPrompt,
           reasoningEffort: args.reasoningEffort,
           serviceTier: args.serviceTier,

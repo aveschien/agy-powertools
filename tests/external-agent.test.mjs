@@ -387,7 +387,8 @@ test('Direct-API worker gates disabled setting, executes parallel read-only tool
       externalPermission: 'read-only',
       externalWorkerEffort: '',
       externalCodexEffort: '',
-      externalCodexServiceTier: ''
+      externalCodexServiceTier: '',
+      externalClaudeEffort: ''
     });
 
     let clock = 2_000_000;
@@ -3759,8 +3760,19 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
   assert.equal(full.effectivePermission, 'full-access');
   assert.equal(full.permissionClamped, false);
   assert.equal(recordedExecCalls.at(-1).permission, 'full-access');
-  const fullResume = await service.continueWorker({ sessionId: full.sessionId, prompt: 'Continue' });
+  const defaultResume = await service.continueWorker({ sessionId: full.sessionId, prompt: 'Continue' });
+  assert.equal(defaultResume.effectivePermission, 'workspace-write');
+  assert.equal(recordedExecCalls.at(-1).permission, 'workspace-write');
+  assert.equal(recordedExecCalls.at(-1).sessionId, 'thread_service_tier_1');
+
+  const fullResume = await service.continueWorker({
+    sessionId: full.sessionId,
+    prompt: 'Continue with full access',
+    permission: 'full-access'
+  });
   assert.equal(fullResume.effectivePermission, 'full-access');
+  assert.equal(fullResume.permissionClamped, false);
+  assert.equal(recordedExecCalls.at(-1).permission, 'full-access');
   assert.equal(recordedExecCalls.at(-1).sessionId, 'thread_service_tier_1');
   assert.equal((await runThroughMcp({ target: 'provider1::gpt-test', permission: 'full-access' })).code, 'unsupported-permission');
   assert.ok(!getWorkspaceToolDefinitions('full-access').some(tool => tool.name === 'run_command'));
@@ -3769,7 +3781,11 @@ test('Codex grants full access only with opt-in, rechecks the resume ceiling, an
     const session = await runThroughMcp({ permission: 'full-access' });
     settings.externalPermission = ceiling;
     writeFileSync(settingsPath, JSON.stringify(settings), 'utf8');
-    const resumed = await service.continueWorker({ sessionId: session.sessionId, prompt: 'Continue under lower ceiling' });
+    const resumed = await service.continueWorker({
+      sessionId: session.sessionId,
+      prompt: 'Continue under lower ceiling',
+      permission: 'full-access'
+    });
     assert.equal(resumed.effectivePermission, ceiling);
     assert.equal(resumed.permissionClamped, true);
     assert.equal(recordedExecCalls.at(-1).permission, ceiling);
@@ -3900,3 +3916,129 @@ test('direct API workers calibrate saved Gemini 4 Hydrogen none before sending r
   assert.equal(explicit.ok, true, explicit.error);
   assert.deepEqual(bodies[2].generationConfig.thinkingConfig, { thinkingLevel: 'XHIGH' });
 });
+
+const CLAUDE_TEST_TARGET = 'claude-code::default';
+const CLAUDE_TEST_CATALOG = { available: true, path: 'claude', defaultModel: 'sonnet', loggedIn: true };
+const CLAUDE_TEST_RESULT = { text: 'Done', sessionId: 'e96d74d0-7c1a-4fd0-83a5-8bbc77686ce3' };
+
+test('Claude asks and workers share the same two slots across service instances', async t => {
+  const { dir } = makeTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const options = {
+    dataDir: dir,
+    listClaudeModelsFn: async () => CLAUDE_TEST_CATALOG
+  };
+  const calls = [];
+  const { promise: activeAsk, resolve: finishAsk } = Promise.withResolvers();
+  const { promise: activeWorker, resolve: finishWorker } = Promise.withResolvers();
+  const service = createExternalAgentService({
+    ...options,
+    runClaudeExecFn: async ({ prompt }) => {
+      calls.push(prompt);
+      if (prompt === 'Hold ask') {
+        await activeAsk;
+        throw new Error('Claude exited');
+      }
+      if (prompt === 'Hold worker') await activeWorker;
+      return CLAUDE_TEST_RESULT;
+    }
+  });
+  const otherService = createExternalAgentService({
+    ...options,
+    runClaudeExecFn: async ({ prompt }) => {
+      calls.push(prompt);
+      return CLAUDE_TEST_RESULT;
+    }
+  });
+  const args = { target: CLAUDE_TEST_TARGET, cwd: dir, ignoreDisabled: true };
+  const seed = await service.runWorker({ ...args, prompt: 'Seed session' });
+  assert.equal(seed.ok, true, seed.error);
+  const resume = { ...args, sessionId: seed.sessionId, prompt: 'Resume session' };
+
+  const ask = service.ask({ ...args, prompt: 'Hold ask' });
+  const worker = service.runWorker({ ...args, prompt: 'Hold worker' });
+  try {
+    await nextTurn();
+    assert.deepEqual(calls.slice(1).sort(), ['Hold ask', 'Hold worker']);
+    assert.equal((await otherService.ask({ ...args, prompt: 'Extra ask' })).code, 'claude-concurrency-limit');
+    assert.equal((await otherService.runWorker({ ...args, prompt: 'Extra worker' })).code, 'claude-concurrency-limit');
+    assert.equal((await otherService.continueWorker(resume)).code, 'claude-concurrency-limit');
+    assert.equal(calls.length, 3);
+
+    finishAsk();
+    assert.equal((await ask).code, 'ask-failed');
+    assert.equal((await otherService.continueWorker(resume)).ok, true);
+  } finally {
+    finishAsk();
+    finishWorker();
+    await Promise.allSettled([ask, worker]);
+  }
+  assert.equal((await worker).ok, true);
+});
+
+for (const { name, entrypoint, error, expectedCode } of [
+  { name: 'HTTP 401', entrypoint: 'ask', error: { status: 401 }, expectedCode: 'ask-failed' },
+  { name: 'HTTP 429', entrypoint: 'runWorker', error: { status: 429 }, expectedCode: 'worker-failed' },
+  { name: 'missing Claude login', entrypoint: 'continueWorker', expectedCode: 'claude-not-logged-in' }
+]) {
+  test(`Claude ${name} from ${entrypoint} cools down all three entrypoints until expiry`, async t => {
+    const { dir } = makeTempDir();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    let shouldFail = false;
+    let time = Date.now();
+    let catalogCalls = 0;
+    const { promise: activeAsk, resolve: finishAsk } = Promise.withResolvers();
+    const service = createExternalAgentService({
+      dataDir: dir,
+      now: () => time,
+      cooldownMs: 5_000,
+      listClaudeModelsFn: async () => {
+        catalogCalls += 1;
+        return { ...CLAUDE_TEST_CATALOG, loggedIn: !shouldFail || Boolean(error) };
+      },
+      runClaudeExecFn: async ({ prompt }) => {
+        if (prompt === 'Already running') {
+          await activeAsk;
+          return CLAUDE_TEST_RESULT;
+        }
+        if (shouldFail && error) throw Object.assign(new Error('Claude request failed'), error);
+        return CLAUDE_TEST_RESULT;
+      }
+    });
+    const args = { target: CLAUDE_TEST_TARGET, cwd: dir, prompt: 'Claude turn', ignoreDisabled: true };
+    const seed = await service.runWorker(args);
+    assert.equal(seed.ok, true, seed.error);
+    const resume = { ...args, sessionId: seed.sessionId };
+    const call = method => service[method](method === 'continueWorker' ? resume : args);
+
+    const alreadyRunning = service.ask({ ...args, prompt: 'Already running' });
+    try {
+      await nextTurn();
+      shouldFail = true;
+      const failure = await call(entrypoint);
+      assert.equal(failure.ok, false);
+      assert.equal(failure.code, expectedCode);
+    } finally {
+      finishAsk();
+      await alreadyRunning;
+    }
+    assert.equal((await alreadyRunning).ok, true);
+    const callsAfterFailure = catalogCalls;
+    shouldFail = false;
+    for (const method of ['ask', 'runWorker', 'continueWorker']) {
+      assert.deepEqual(await call(method), {
+        ok: false,
+        code: 'cooldown',
+        target: CLAUDE_TEST_TARGET,
+        error: `Target ${CLAUDE_TEST_TARGET} is in cooldown for 5s`
+      });
+    }
+    assert.equal(catalogCalls, callsAfterFailure);
+
+    time += 5_000;
+    for (const method of ['ask', 'runWorker', 'continueWorker']) {
+      const result = await call(method);
+      assert.equal(result.ok, true, result.error);
+    }
+  });
+}
